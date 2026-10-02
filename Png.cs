@@ -19,21 +19,21 @@ internal static class Png
     // rgb: w*h*3 bytes, bottom-up rows (OpenGL convention), tightly packed.
     public static void WriteRgbBottomUp(string path, byte[] rgb, int w, int h)
     {
-        // --- raw PNG image data: (filter byte + RGB row) per scanline, top-down
+        // raw PNG image data: (filter byte + RGB row) per scanline, top-down
         int rowBytes = w * 3;
         var raw = new byte[(rowBytes + 1) * h];
         for (int y = 0; y < h; y++)
         {
-            int src = (h - 1 - y) * rowBytes;       // flip vertically
+            int src = (h - 1 - y) * rowBytes; // flip vertically
             int dst = y * (rowBytes + 1);
-            raw[dst] = 0;                           // filter: None
+            raw[dst] = 0; // filter: None
             Buffer.BlockCopy(rgb, src, raw, dst + 1, rowBytes);
         }
 
         using var f = new FileStream(path, FileMode.Create, FileAccess.Write);
 
         // --- PNG signature
-        f.Write(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 });
+        f.Write([137, 80, 78, 71, 13, 10, 26, 10]);
 
         // --- IHDR: width, height, bit depth 8, color type 2 (RGB)
         var ihdr = new byte[13];
@@ -98,8 +98,7 @@ internal static class Png
         b[o + 2] = (byte)(v >> 8); b[o + 3] = (byte)v;
     }
 
-    // --- CRC-32 (PNG polynomial 0xEDB88320), table built once -----------------
-
+    // CRC-32 (PNG polynomial 0xEDB88320), table built once
     private static readonly uint[] CrcTable = BuildCrcTable();
 
     private static uint[] BuildCrcTable()
@@ -135,6 +134,7 @@ internal static class Png
         const uint Mod = 65521;
         uint a = 1, b = 0;
         int i = 0, len = data.Length;
+
         while (len > 0)
         {
             int n = Math.Min(len, 5552); // max bytes before 32-bit overflow
@@ -142,6 +142,7 @@ internal static class Png
             a %= Mod; b %= Mod;
             len -= n;
         }
+
         return (b << 16) | a;
     }
 }

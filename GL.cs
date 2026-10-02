@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Runtime.InteropServices;
 
 namespace Cloth;
@@ -128,6 +128,24 @@ internal static class GL
     public static GlBindBufferBaseD glBindBufferBase;
     public static GlUniform1fD glUniform1f;
 
+    public const uint GL_FRAMEBUFFER = 0x8D40, GL_DEPTH_ATTACHMENT = 0x8D00, GL_FRAMEBUFFER_COMPLETE = 0x8CD5;
+    public const uint GL_DEPTH_COMPONENT = 0x1902, GL_DEPTH_COMPONENT24 = 0x81A6, GL_CLAMP_TO_EDGE = 0x812F;
+    public const uint GL_RGBA = 0x1908, GL_RGBA8 = 0x8058, GL_NEAREST = 0x2600;
+    public const uint GL_POLYGON_OFFSET_FILL = 0x8037;
+    [DllImport("opengl32.dll")] public static extern uint glGetError();
+    [DllImport("opengl32.dll")] public static extern IntPtr glGetString(uint name);
+    [DllImport("opengl32.dll")] public static extern void glDrawBuffer(uint buffer);
+    [DllImport("opengl32.dll")] public static extern void glReadBuffer(uint buffer);
+    [DllImport("opengl32.dll")] public static extern void glPolygonOffset(float factor, float units);
+    [DllImport("opengl32.dll")] public static extern void glDeleteTextures(int count, ref uint texture);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate void GlFramebufferTexture2DD(uint target, uint attachment, uint textureTarget, uint texture, int level);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate uint GlCheckFramebufferStatusD(uint target);
+    public static GlGenD glGenFramebuffers, glDeleteBuffers, glDeleteVertexArrays, glDeleteFramebuffers;
+    public static GlBindBufferD glBindFramebuffer;
+    public static GlFramebufferTexture2DD glFramebufferTexture2D;
+    public static GlCheckFramebufferStatusD glCheckFramebufferStatus;
+    public static GlDeleteShaderD glDeleteProgram;
+
     static T Get<T>(string name) where T : Delegate
     {
         IntPtr p = Win.wglGetProcAddress(name);
@@ -174,6 +192,14 @@ internal static class GL
         glBindBufferBase = Get<GlBindBufferBaseD>("glBindBufferBase");
         glUniform1f = Get<GlUniform1fD>("glUniform1f");
 
+        glGenFramebuffers = Get<GlGenD>("glGenFramebuffers");
+        glDeleteFramebuffers = Get<GlGenD>("glDeleteFramebuffers");
+        glDeleteBuffers = Get<GlGenD>("glDeleteBuffers");
+        glDeleteVertexArrays = Get<GlGenD>("glDeleteVertexArrays");
+        glDeleteProgram = Get<GlDeleteShaderD>("glDeleteProgram");
+        glBindFramebuffer = Get<GlBindBufferD>("glBindFramebuffer");
+        glFramebufferTexture2D = Get<GlFramebufferTexture2DD>("glFramebufferTexture2D");
+        glCheckFramebufferStatus = Get<GlCheckFramebufferStatusD>("glCheckFramebufferStatus");
         IntPtr swap = Win.wglGetProcAddress("wglSwapIntervalEXT");
 
         if (swap != IntPtr.Zero && (long)swap > 3)

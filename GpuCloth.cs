@@ -25,16 +25,17 @@ using System;
 using System.Collections.Generic;
 using System.Numerics;
 using System.Runtime.InteropServices;
+using System.Text;
 
 namespace Cloth;
 
 internal static class GpuCloth
 {
-    const int GN = 320;            // grid resolution per side (GN*GN particles)
-    const float Width = 3.0f;      // world size of the sheet
+    const int GN = 320; // grid resolution per side (GN*GN particles)
+    const float Width = 3.0f; // world size of the sheet
     const int SubSteps = 4;
     const int Iters = 4;
-    const float Dt = 1f / 240f;    // SubSteps * Dt = 1/60 s per frame (real time)
+    const float Dt = 1f / 240f; // SubSteps * Dt = 1/60 s per frame (real time)
     const float Gravity = 9.8f;
     const float Damp = 0.99f;
 
@@ -47,18 +48,19 @@ internal static class GpuCloth
     const float AeroCoeff = 0.14f;
     const float AeroMaxRel = 30f;
 
-    const int Local = 256;  // compute local_size_x
-    const int Colors = 12;  // 4 structural + 4 shear + 4 bend
+    const int Local = 256; // compute local_size_x
+    const int Colors = 12; // 4 structural + 4 shear + 4 bend
 
-    static int M;          // particle count
-    static int ConCount;   // total constraints
-    static int IdxCount;   // render index count
+    static int M; // particle count
+    static int ConCount; // total constraints
+    static int IdxCount; // render index count
 
-    public static int ParticleCount => M;        // for the title-bar HUD
+    public static int ParticleCount => M; // for the title-bar HUD
     public static int ConstraintCount => ConCount;
 
     static uint _posBuf, _prevBuf, _lamBuf, _conBuf, _vtxBuf, _ebo, _vao;
     static uint _predict, _clear, _solve, _floor, _build;
+    static float[] _initialPositions, _initialPrevious;
 
     // colour ranges into _conBuf (offset,count)
     static readonly int[] _colOff = new int[Colors];
@@ -70,11 +72,13 @@ internal static class GpuCloth
     {
         M = GN * GN;
 
-        // --- particles -----------------------------------------------------
+        // particles
         var pos = new float[M * 4];
         var prev = new float[M * 4];
         float top = Width * 0.5f;
+
         for (int j = 0; j < GN; j++)
+        {
             for (int i = 0; i < GN; i++)
             {
                 int k = Idx(i, j);
@@ -84,8 +88,12 @@ internal static class GpuCloth
                 pos[k * 4] = x; pos[k * 4 + 1] = y; pos[k * 4 + 2] = 0f; pos[k * 4 + 3] = invMass;
                 prev[k * 4] = x; prev[k * 4 + 1] = y; prev[k * 4 + 2] = 0f; prev[k * 4 + 3] = 0f;
             }
+        }
 
-        // --- constraints, grouped by colour --------------------------------
+        _initialPositions = pos;
+        _initialPrevious = prev;
+
+        // constraints, grouped by colour
         // Analytic graph coloring on the grid — no two constraints in a colour
         // share a particle, so each colour is one race-free dispatch:
         //   colours 0,1:   horizontal structural, by i&1
@@ -99,9 +107,14 @@ internal static class GpuCloth
         // (i>>1)&1 flips every 2 columns, so conflicting pairs always land in
         // different colours. Constraints 4+ columns apart share nothing.
         var buckets = new List<(int a, int b, float rest)>[Colors];
-        for (int c = 0; c < Colors; c++) buckets[c] = new List<(int, int, float)>();
+
+        for (int c = 0; c < Colors; c++)
+        {
+            buckets[c] = new List<(int, int, float)>();
+        }
 
         Vector3 P(int i, int j) => new(pos[Idx(i, j) * 4], pos[Idx(i, j) * 4 + 1], pos[Idx(i, j) * 4 + 2]);
+
         void AddCon(int colour, int i0, int j0, int i1, int j1)
         {
             int a = Idx(i0, j0), b = Idx(i1, j1);
@@ -111,26 +124,32 @@ internal static class GpuCloth
         for (int j = 0; j < GN; j++)
             for (int i = 0; i < GN; i++)
             {
-                if (i + 1 < GN) AddCon(i & 1, i, j, i + 1, j);          // H structural
-                if (j + 1 < GN) AddCon(2 + (j & 1), i, j, i, j + 1);    // V structural
+                if (i + 1 < GN) AddCon(i & 1, i, j, i + 1, j); // H structural
+                if (j + 1 < GN) AddCon(2 + (j & 1), i, j, i, j + 1); // V structural
                 if (i + 1 < GN && j + 1 < GN) AddCon(4 + (i & 1), i, j, i + 1, j + 1); // '\'
                 if (i + 1 < GN && j + 1 < GN) AddCon(6 + (i & 1), i + 1, j, i, j + 1); // '/'
-                if (i + 2 < GN) AddCon(8 + ((i >> 1) & 1), i, j, i + 2, j);   // H bend
-                if (j + 2 < GN) AddCon(10 + ((j >> 1) & 1), i, j, i, j + 2);  // V bend
+                if (i + 2 < GN) AddCon(8 + ((i >> 1) & 1), i, j, i + 2, j); // H bend
+                if (j + 2 < GN) AddCon(10 + ((j >> 1) & 1), i, j, i, j + 2); // V bend
             }
 
         ConCount = 0;
-        for (int c = 0; c < Colors; c++) ConCount += buckets[c].Count;
+
+        for (int c = 0; c < Colors; c++)
+        {
+            ConCount += buckets[c].Count;
+        }
 
         // flatten into one int[] (a, b, restBits, pad) ordered by colour. The
         // compliance is *not* baked in: it arrives as a per-dispatch uniform
         // chosen from the active material, so material switches are free.
         var conData = new int[ConCount * 4];
         int w = 0;
+
         for (int c = 0; c < Colors; c++)
         {
             _colOff[c] = w / 4;
             _colCnt[c] = buckets[c].Count;
+
             foreach (var (a, b, rest) in buckets[c])
             {
                 conData[w++] = a;
@@ -140,10 +159,11 @@ internal static class GpuCloth
             }
         }
 
-        // --- render index buffer (static; no tearing on the GPU path) ------
+        // render index buffer (static; no tearing on the GPU path)
         var idx = new uint[(GN - 1) * (GN - 1) * 6];
         int e = 0;
         for (int j = 0; j < GN - 1; j++)
+        {
             for (int i = 0; i < GN - 1; i++)
             {
                 uint a = (uint)Idx(i, j), b = (uint)Idx(i + 1, j);
@@ -151,38 +171,73 @@ internal static class GpuCloth
                 idx[e++] = a; idx[e++] = b; idx[e++] = c;
                 idx[e++] = b; idx[e++] = d; idx[e++] = c;
             }
+        }
+
         IdxCount = idx.Length;
 
-        // --- GPU buffers ---------------------------------------------------
+        // GPU buffers
         _posBuf = MakeSsbo(pos);
         _prevBuf = MakeSsbo(prev);
-        _lamBuf = MakeSsboF(ConCount);                 // zero-initialised lambda
+        _lamBuf = MakeSsboF(ConCount); // zero-initialised lambda
         _conBuf = MakeSsboI(conData);
         _vtxBuf = MakeSsboEmpty(M * 8 * sizeof(float)); // pos3+nrm3+uv2, written by build pass
 
         // render VAO pulls vertices from _vtxBuf
-        _vao = 0; GL.glGenVertexArrays(1, ref _vao); GL.glBindVertexArray(_vao);
+        _vao = 0; GL.glGenVertexArrays(1, ref _vao);
+        GL.glBindVertexArray(_vao);
         GL.glBindBuffer(GL.GL_ARRAY_BUFFER, _vtxBuf);
         int stride = 8 * sizeof(float);
-        GL.glVertexAttribPointer(0, 3, GL.GL_FLOAT, 0, stride, 0); GL.glEnableVertexAttribArray(0);
-        GL.glVertexAttribPointer(1, 3, GL.GL_FLOAT, 0, stride, 3 * sizeof(float)); GL.glEnableVertexAttribArray(1);
-        GL.glVertexAttribPointer(2, 2, GL.GL_FLOAT, 0, stride, 6 * sizeof(float)); GL.glEnableVertexAttribArray(2);
+        GL.glVertexAttribPointer(0, 3, GL.GL_FLOAT, 0, stride, 0);
+        GL.glEnableVertexAttribArray(0);
+        GL.glVertexAttribPointer(1, 3, GL.GL_FLOAT, 0, stride, 3 * sizeof(float));
+        GL.glEnableVertexAttribArray(1);
+        GL.glVertexAttribPointer(2, 2, GL.GL_FLOAT, 0, stride, 6 * sizeof(float));
+        GL.glEnableVertexAttribArray(2);
         _ebo = 0; GL.glGenBuffers(1, ref _ebo);
         GL.glBindBuffer(GL.GL_ELEMENT_ARRAY_BUFFER, _ebo);
         UploadU(GL.GL_ELEMENT_ARRAY_BUFFER, idx);
 
-        // --- compute programs ----------------------------------------------
+        // compute programs
         _predict = BuildCompute(PredictCS);
         _clear = BuildCompute(ClearCS);
         _solve = BuildCompute(SolveCS);
         _floor = BuildCompute(FloorCS);
         _build = BuildCompute(BuildCS);
+        BuildMesh(); // initialise normals before the first aerodynamic predict
+    }
+
+    public static void Reset()
+    {
+        void Upload(uint buffer, float[] values)
+        {
+            GL.glBindBuffer(GL.GL_SHADER_STORAGE_BUFFER, buffer);
+            GCHandle h = GCHandle.Alloc(values, GCHandleType.Pinned);
+
+            try
+            {
+                GL.glBufferData(GL.GL_SHADER_STORAGE_BUFFER, values.Length * sizeof(float), h.AddrOfPinnedObject(), GL.GL_DYNAMIC_DRAW);
+            }
+            finally
+            {
+                h.Free();
+            }
+        }
+
+        Upload(_posBuf, _initialPositions); Upload(_prevBuf, _initialPrevious);
+        BuildMesh();
+    }
+
+    static void BuildMesh()
+    {
+        GL.glBindBufferBase(GL.GL_SHADER_STORAGE_BUFFER, 0, _posBuf);
+        GL.glBindBufferBase(GL.GL_SHADER_STORAGE_BUFFER, 4, _vtxBuf);
+        GL.glUseProgram(_build); Set1i(_build, "uGN", GN); GL.glDispatchCompute(Groups(M), 1, 1);
+        GL.glMemoryBarrier(GL.GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT | GL.GL_SHADER_STORAGE_BARRIER_BIT);
     }
 
     static uint Groups(int n) => (uint)((n + Local - 1) / Local);
 
-    public static void Step(float time, float windScale, int windOn, int aeroOn,
-                            float structComp, float shearComp, float bendComp)
+    public static void Step(float time, float windScale, int windOn, int aeroOn, float structComp, float shearComp, float bendComp, float friction)
     {
         GL.glBindBufferBase(GL.GL_SHADER_STORAGE_BUFFER, 0, _posBuf);
         GL.glBindBufferBase(GL.GL_SHADER_STORAGE_BUFFER, 1, _prevBuf);
@@ -201,7 +256,7 @@ internal static class GpuCloth
             Set1i(_predict, "uCount", M);
             Set1i(_predict, "uGN", GN);
             Set1f(_predict, "uDt", Dt);
-            Set1f(_predict, "uTime", time);
+            Set1f(_predict, "uTime", time + s * Dt);
             Set1f(_predict, "uDamp", Damp);
             Set1f(_predict, "uGravity", Gravity);
             Set3f(_predict, "uWindDir", 0.9428f, 0.0471f, 0.3300f); // normalize(1,0.05,0.35)
@@ -226,7 +281,9 @@ internal static class GpuCloth
             // graph-colored constraint relaxation
             GL.glUseProgram(_solve);
             Set1f(_solve, "uDt", Dt);
+
             for (int it = 0; it < Iters; it++)
+            {
                 for (int c = 0; c < Colors; c++)
                 {
                     if (_colCnt[c] == 0) continue;
@@ -236,12 +293,13 @@ internal static class GpuCloth
                     GL.glDispatchCompute(Groups(_colCnt[c]), 1, 1);
                     GL.glMemoryBarrier(GL.GL_SHADER_STORAGE_BARRIER_BIT);
                 }
+            }
 
             // ground plane: project out + tangential friction (same as CPU path)
             GL.glUseProgram(_floor);
             Set1i(_floor, "uCount", M);
             Set1f(_floor, "uFloorY", FloorY + FloorEps);
-            Set1f(_floor, "uFriction", FloorFriction);
+            Set1f(_floor, "uFriction", friction);
             GL.glDispatchCompute(Groups(M), 1, 1);
             GL.glMemoryBarrier(GL.GL_SHADER_STORAGE_BARRIER_BIT);
         }
@@ -259,15 +317,21 @@ internal static class GpuCloth
         GL.glDrawElements(GL.GL_TRIANGLES, IdxCount, GL.GL_UNSIGNED_INT, IntPtr.Zero);
     }
 
-    // ---- buffer + program helpers -----------------------------------------
-
     static uint MakeSsbo(float[] data)
     {
         uint b = 0; GL.glGenBuffers(1, ref b);
         GL.glBindBuffer(GL.GL_SHADER_STORAGE_BUFFER, b);
         GCHandle h = GCHandle.Alloc(data, GCHandleType.Pinned);
-        try { GL.glBufferData(GL.GL_SHADER_STORAGE_BUFFER, data.Length * sizeof(float), h.AddrOfPinnedObject(), GL.GL_DYNAMIC_DRAW); }
-        finally { h.Free(); }
+
+        try
+        {
+            GL.glBufferData(GL.GL_SHADER_STORAGE_BUFFER, data.Length * sizeof(float), h.AddrOfPinnedObject(), GL.GL_DYNAMIC_DRAW);
+        }
+        finally
+        {
+            h.Free();
+        }
+
         return b;
     }
 
@@ -276,14 +340,23 @@ internal static class GpuCloth
         uint b = 0; GL.glGenBuffers(1, ref b);
         GL.glBindBuffer(GL.GL_SHADER_STORAGE_BUFFER, b);
         GCHandle h = GCHandle.Alloc(data, GCHandleType.Pinned);
-        try { GL.glBufferData(GL.GL_SHADER_STORAGE_BUFFER, data.Length * sizeof(int), h.AddrOfPinnedObject(), GL.GL_DYNAMIC_DRAW); }
-        finally { h.Free(); }
+
+        try
+        {
+            GL.glBufferData(GL.GL_SHADER_STORAGE_BUFFER, data.Length * sizeof(int), h.AddrOfPinnedObject(), GL.GL_DYNAMIC_DRAW);
+        }
+        finally
+        {
+            h.Free();
+        }
+
         return b;
     }
 
     static uint MakeSsboF(int count)
     {
-        uint b = 0; GL.glGenBuffers(1, ref b);
+        uint b = 0; 
+        GL.glGenBuffers(1, ref b);
         GL.glBindBuffer(GL.GL_SHADER_STORAGE_BUFFER, b);
         GL.glBufferData(GL.GL_SHADER_STORAGE_BUFFER, count * sizeof(float), IntPtr.Zero, GL.GL_DYNAMIC_DRAW);
         return b;
@@ -291,7 +364,8 @@ internal static class GpuCloth
 
     static uint MakeSsboEmpty(int bytes)
     {
-        uint b = 0; GL.glGenBuffers(1, ref b);
+        uint b = 0; 
+        GL.glGenBuffers(1, ref b);
         GL.glBindBuffer(GL.GL_SHADER_STORAGE_BUFFER, b);
         GL.glBufferData(GL.GL_SHADER_STORAGE_BUFFER, bytes, IntPtr.Zero, GL.GL_DYNAMIC_DRAW);
         return b;
@@ -300,14 +374,21 @@ internal static class GpuCloth
     static void UploadU(uint target, uint[] data)
     {
         GCHandle h = GCHandle.Alloc(data, GCHandleType.Pinned);
-        try { GL.glBufferData(target, data.Length * sizeof(uint), h.AddrOfPinnedObject(), GL.GL_STATIC_DRAW); }
-        finally { h.Free(); }
+
+        try
+        {
+            GL.glBufferData(target, data.Length * sizeof(uint), h.AddrOfPinnedObject(), GL.GL_STATIC_DRAW);
+        }
+        finally
+        {
+            h.Free();
+        }
     }
 
     static byte[] Ascii(string s)
     {
         var b = new byte[s.Length + 1];
-        System.Text.Encoding.ASCII.GetBytes(s, 0, s.Length, b, 0);
+        Encoding.ASCII.GetBytes(s, 0, s.Length, b, 0);
         return b;
     }
 
@@ -319,31 +400,42 @@ internal static class GpuCloth
     {
         uint sh = GL.glCreateShader(GL.GL_COMPUTE_SHADER);
         IntPtr str = Marshal.StringToHGlobalAnsi(src);
-        try { GL.glShaderSource(sh, 1, [str], IntPtr.Zero); }
-        finally { Marshal.FreeHGlobal(str); }
+
+        try
+        {
+            GL.glShaderSource(sh, 1, [str], IntPtr.Zero);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(str);
+        }
+
         GL.glCompileShader(sh);
-        int ok = 0; GL.glGetShaderiv(sh, GL.GL_COMPILE_STATUS, ref ok);
+        int ok = 0;
+        GL.glGetShaderiv(sh, GL.GL_COMPILE_STATUS, ref ok);
+
         if (ok == 0)
         {
             var log = new byte[4096]; int len = 0;
             GL.glGetShaderInfoLog(sh, log.Length, ref len, log);
             throw new Exception("Compute compile error: " + System.Text.Encoding.ASCII.GetString(log, 0, len));
         }
+
         uint prog = GL.glCreateProgram();
         GL.glAttachShader(prog, sh);
         GL.glLinkProgram(prog);
         int linked = 0; GL.glGetProgramiv(prog, GL.GL_LINK_STATUS, ref linked);
+
         if (linked == 0)
         {
             var log = new byte[4096]; int len = 0;
             GL.glGetProgramInfoLog(prog, log.Length, ref len, log);
             throw new Exception("Compute link error: " + System.Text.Encoding.ASCII.GetString(log, 0, len));
         }
+
         GL.glDeleteShader(sh);
         return prog;
     }
-
-    // ---- compute shaders ---------------------------------------------------
 
     const string NoiseGLSL = @"
 float fade(float t){ return t*t*t*(t*(t*6.0-15.0)+10.0); }

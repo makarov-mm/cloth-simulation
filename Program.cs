@@ -23,7 +23,7 @@ using System.Runtime.InteropServices;
 
 namespace Cloth;
 
-internal static class Program
+internal static partial class Program
 {
     const int N = 64; // grid resolution (N x N particles)
     const float W = 2.0f; // cloth width / height (world units)
@@ -36,10 +36,10 @@ internal static class Program
     static readonly float Spacing = W / (N - 1);
     static readonly float ColRadius = 0.38f * Spacing; // self-collision particle radius (< rest spacing)
 
-    static readonly Vector3 SphereC = new(0f, -0.15f, 0f);
-    const float SphereR = 0.4f; // sized so the 2x2 sheet has a real skirt to drape
-                                // (at the old 0.6 the sheet barely capped the sphere)
-    const float Friction = 0.25f; // tangential velocity bled off on contact (0 = ice, 1 = sticky)
+    static readonly Vector3 SphereC = new(0f, FloorY + SphereR, 0f);
+    const float SphereR = 0.55f; // sits on the visible floor, with room for a skirt
+                                 // (at the old 0.6 the sheet barely capped the sphere)
+    static float Friction = 0.35f; // tangential velocity bled off on contact (0 = ice, 1 = sticky)
     const float ColEps = 0.01f;   // keep the sheet a hair off the surface to avoid z-fighting
     const float TearFactor = 4.0f; // a constraint snaps once stretched past Rest * TearFactor.
                                    // High enough that ordinary settling/wind never tears — only a
@@ -49,11 +49,10 @@ internal static class Program
     // falling forever; the default hanging curtain clears it with room to spare.
     const float FloorY = -1.6f;
     const float FloorEps = 0.01f;     // rest a hair above the plane (no z-fighting)
-    const float FloorFriction = 0.3f; // horizontal slide bled off on contact
 
     // XPBD compliance (inverse stiffness, world-unit^2 / force). 0 = perfectly
     // rigid. Higher = softer. Because XPBD divides compliance by dt^2, stiffness
-    // is a *material property*, independent of how many solver iterations run —
+    // is specified as a material property; finite-iteration convergence still matters —
     // which is what makes runtime material presets possible: switching material
     // just swaps three compliance numbers, no constraint rebuild, no re-tuning
     // of the iteration count. Cycle with M.
@@ -67,10 +66,10 @@ internal static class Program
 
     internal static readonly Material[] Materials =
     [
-        new() { Name = "Cotton", Struct = 0f,    Shear = 2e-5f, Bend = 6e-4f }, // the original tuning
+        new() { Name = "Cotton", Struct = 0f,    Shear = 2e-5f, Bend = 6e-4f }, // the woven cloth
         new() { Name = "Silk",   Struct = 0f,    Shear = 6e-5f, Bend = 6e-3f }, // drapes into fine folds
         new() { Name = "Canvas", Struct = 0f,    Shear = 4e-6f, Bend = 8e-6f }, // stiff, holds its shape
-        new() { Name = "Rubber", Struct = 4e-4f, Shear = 2e-4f, Bend = 2e-3f }, // visibly stretchy
+        new() { Name = "Rubber", Struct = 7e-6f, Shear = 2e-5f, Bend = 2e-3f }, // elastic without collapsing under its own weight
     ];
     static int _matIdx;
     static Material Mat => Materials[_matIdx];
@@ -121,12 +120,8 @@ internal static class Program
     static bool _topoDirty = true; // index buffer needs a rebuild/upload
     static bool _tearing = false;  // OFF by default (toggle with T). Wind/settling never tears;
                                    // when enabled, only a hard mouse yank snaps edges.
-    static uint _fabricTex;
-    static float[] SphV;
-    static uint[] SphI;
-    static int SphICount;
 
-    static int _w = 1080, _h = 1080;
+    static int _w = 1440, _h = 960;
     static bool _running = true;
     static Win.WndProc _wndProcRef;
 
@@ -139,336 +134,28 @@ internal static class Program
     static bool _aero = true;  // A: aerodynamic (normal-pressure) wind coupling
     static bool _vsync = true; // V: vsync toggle (for uncapped frame-rate tests)
     static bool _shot;         // P: capture a PNG screenshot after the next present
-    static string _shotName;   // last saved screenshot (shown in the title HUD)
     static int _lastX, _lastY, _mx, _my;
     static int _grabIndex = -1;
     static bool _grabWasPinned;
     static Vector3 _grabOrigPin;
-    static readonly Vector3 Target = new(0f, -0.1f, 0f);
+    static Vector3 Target = new(0f, -0.15f, 0f);
 
     [STAThread]
-    static void Main()
+    static void Main(string[] args)
     {
-        InitCloth();
-
-        IntPtr hInstance = Win.GetModuleHandleW(IntPtr.Zero);
-        const string cls = "ClothGLWindow";
-
-        _wndProcRef = WindowProc;
-        var wc = new Win.WNDCLASSEX
+        try
         {
-            cbSize = (uint)Marshal.SizeOf<Win.WNDCLASSEX>(),
-            style = Win.CS_OWNDC | Win.CS_HREDRAW | Win.CS_VREDRAW,
-            lpfnWndProc = Marshal.GetFunctionPointerForDelegate(_wndProcRef),
-            hInstance = hInstance,
-            hCursor = Win.LoadCursorW(IntPtr.Zero, (IntPtr)Win.IDC_ARROW),
-            lpszClassName = cls,
-        };
-        if (Win.RegisterClassExW(ref wc) == 0)
-            throw new Exception("RegisterClassEx failed: " + Marshal.GetLastWin32Error());
-
-        IntPtr hwnd = Win.CreateWindowExW(
-            0, cls, "Cloth — XPBD — C#/OpenGL",
-            Win.WS_OVERLAPPEDWINDOW | Win.WS_VISIBLE,
-            Win.CW_USEDEFAULT, Win.CW_USEDEFAULT, _w, _h,
-            IntPtr.Zero, IntPtr.Zero, hInstance, IntPtr.Zero);
-        if (hwnd == IntPtr.Zero)
-            throw new Exception("CreateWindowEx failed: " + Marshal.GetLastWin32Error());
-
-        IntPtr hdc = Win.GetDC(hwnd);
-        IntPtr ctx = CreateGLContext(hdc);
-        GL.Load();
-        if (GL.wglSwapIntervalEXT != null) GL.wglSwapIntervalEXT(1);
-
-        if (Win.GetClientRect(hwnd, out var rc)) { _w = rc.right - rc.left; _h = rc.bottom - rc.top; }
-
-        uint gradProg = BuildProgram(QuadVS, GradFS);
-        uint litProg = BuildProgram(LitVS, LitFS);
-        uint sphProg = BuildProgram(SphereVS, SphereFS);
-        uint floorProg = BuildProgram(FloorVS, FloorFS);
-        uint shadowProg = BuildProgram(ShadowVS, ShadowFS);
-
-        int gScale = GL.glGetUniformLocation(gradProg, Ascii("uScale"));
-        int uMVP = GL.glGetUniformLocation(litProg, Ascii("uMVP"));
-        int uCam = GL.glGetUniformLocation(litProg, Ascii("uCam"));
-        int uLight = GL.glGetUniformLocation(litProg, Ascii("uLight"));
-        int uFront = GL.glGetUniformLocation(litProg, Ascii("uFront"));
-        int uBack = GL.glGetUniformLocation(litProg, Ascii("uBack"));
-
-        int sMVP = GL.glGetUniformLocation(sphProg, Ascii("uMVP"));
-        int sCam = GL.glGetUniformLocation(sphProg, Ascii("uCam"));
-        int sLight = GL.glGetUniformLocation(sphProg, Ascii("uLight"));
-        int sColor = GL.glGetUniformLocation(sphProg, Ascii("uColor"));
-
-        int fMVP = GL.glGetUniformLocation(floorProg, Ascii("uMVP"));
-        int fCam = GL.glGetUniformLocation(floorProg, Ascii("uCam"));
-        int fLight = GL.glGetUniformLocation(floorProg, Ascii("uLight"));
-
-        int shMVP = GL.glGetUniformLocation(shadowProg, Ascii("uMVP"));
-        int shColor = GL.glGetUniformLocation(shadowProg, Ascii("uColor"));
-        int shAlpha = GL.glGetUniformLocation(shadowProg, Ascii("uAlpha"));
-
-        // direction the light travels (downward), used to project the shadow
-        Vector3 shadowLightDir = Vector3.Normalize(new Vector3(0.4f, 0.85f, 0.5f)) * -1f;
-
-        uint quadVao = MakeQuadVao();
-        MakeMeshVao(out uint clothVao, out uint clothVbo);
-        BuildSphereMesh(48, 96);
-        MakeStaticVao(SphV, SphI, out uint sphVao);
-
-        // ground plane: one big quad (pos3 + normal3), normal pointing up
-        const float fext = 8f;
-        float[] floorV =
-        [
-            -fext, FloorY, -fext, 0f, 1f, 0f,
-             fext, FloorY, -fext, 0f, 1f, 0f,
-             fext, FloorY,  fext, 0f, 1f, 0f,
-            -fext, FloorY,  fext, 0f, 1f, 0f,
-        ];
-        uint[] floorI = [0, 1, 2, 0, 2, 3];
-        MakeStaticVao(floorV, floorI, out uint floorVao);
-
-        _fabricTex = MakeFabricTexture(512);
-        int uTex = GL.glGetUniformLocation(litProg, Ascii("uTex"));
-
-        GpuCloth.Init(); // build GPU buffers + compute programs (102k-particle path)
-
-        // Ground plane, drawn in both paths.
-        void DrawFloor(float[] mvp, Vector3 eye)
-        {
-            GL.glUseProgram(floorProg);
-            GL.glUniformMatrix4fv(fMVP, 1, 0, mvp);
-            GL.glUniform3f(fCam, eye.X, eye.Y, eye.Z);
-            GL.glUniform3f(fLight, 0.4f, 0.85f, 0.5f);
-            GL.glBindVertexArray(floorVao);
-            GL.glDrawElements(GL.GL_TRIANGLES, 6, GL.GL_UNSIGNED_INT, IntPtr.Zero);
+            RunStudio(args);
         }
-
-        // Soft contact shadow: the CPU cloth flattened onto the floor (a hair above
-        // it to avoid z-fighting), drawn blended with depth writes off.
-        void DrawShadow(float[] mvp)
+        catch (Exception error)
         {
-            if (MeshICount == 0) return;
-            float[] shMvp = Mul(mvp, ShadowMatrix(FloorY + 0.004f, shadowLightDir));
-            GL.glEnable(GL.GL_BLEND);
-            GL.glBlendFunc(GL.GL_SRC_ALPHA, GL.GL_ONE_MINUS_SRC_ALPHA);
-            GL.glDepthMask(0);
-            GL.glUseProgram(shadowProg);
-            GL.glUniformMatrix4fv(shMVP, 1, 0, shMvp);
-            GL.glUniform3f(shColor, 0.0f, 0.0f, 0.0f);
-            GL.glUniform1f(shAlpha, 0.33f);
-            GL.glBindVertexArray(clothVao);
-            GL.glDrawElements(GL.GL_TRIANGLES, MeshICount, GL.GL_UNSIGNED_INT, IntPtr.Zero);
-            GL.glDepthMask(1);
-            GL.glDisable(GL.GL_BLEND);
+            Console.Error.WriteLine(error);
+            try { System.IO.File.WriteAllText(System.IO.Path.Combine(AppContext.BaseDirectory, "cloth-error.log"), error.ToString()); }
+            catch (Exception logError) when (logError is System.IO.IOException or UnauthorizedAccessException) { }
+            Environment.ExitCode = 1;
+            if (Array.IndexOf(args, "--capture") < 0 && Array.IndexOf(args, "--self-test") < 0)
+                Win.MessageBoxW(IntPtr.Zero, error.Message + "\n\nDetails: cloth-error.log", "Cloth Studio", 0x10);
         }
-
-        var clock = Stopwatch.StartNew();
-
-        // Title-bar HUD: FPS + current mode, refreshed twice a second. A text
-        // overlay would need a font path; the title bar is the zero-dependency HUD.
-        int frames = 0;
-        double hudLast = 0;
-        bool vsyncApplied = _vsync;
-
-        while (_running)
-        {
-            while (Win.PeekMessageW(out var msg, IntPtr.Zero, 0, 0, Win.PM_REMOVE))
-            {
-                if (msg.message == Win.WM_QUIT) { _running = false; break; }
-                Win.TranslateMessage(ref msg);
-                Win.DispatchMessageW(ref msg);
-            }
-            if (!_running) break;
-
-            if (vsyncApplied != _vsync && GL.wglSwapIntervalEXT != null)
-            {
-                GL.wglSwapIntervalEXT(_vsync ? 1 : 0);
-                vsyncApplied = _vsync;
-            }
-
-            float t = (float)clock.Elapsed.TotalSeconds;
-
-            frames++;
-            double now = clock.Elapsed.TotalSeconds;
-            if (now - hudLast >= 0.5)
-            {
-                double fps = frames / (now - hudLast);
-                frames = 0; hudLast = now;
-                string path = _gpu
-                    ? $"GPU 320\u00b2 ({GpuCloth.ParticleCount:n0} particles, {GpuCloth.ConstraintCount:n0} constraints)"
-                    : $"CPU 64\u00b2 ({N * N:n0} particles, {Cons.Count:n0} constraints)";
-                string shot = _shotName != null ? $" \u00b7 saved {_shotName}" : "";
-                Win.SetWindowTextW(hwnd,
-                    $"Cloth \u2014 XPBD \u2014 {path} \u00b7 {Mat.Name} \u00b7 wind {(_windOn ? $"{_windScale * 100f:0}%" : "off")}" +
-                    $" \u00b7 aero {(_aero ? "on" : "off")} \u00b7 {fps:0} FPS{(_vsync ? " (vsync)" : "")}{shot}");
-            }
-
-            // camera
-            var eye = Target + new Vector3(
-                _dist * MathF.Cos(_pitch) * MathF.Sin(_yaw),
-                _dist * MathF.Sin(_pitch),
-                _dist * MathF.Cos(_pitch) * MathF.Cos(_yaw));
-            float aspect = (float)_w / _h;
-            float[] mvp = Mul(Perspective(0.85f, aspect, 0.05f, 60f), LookAt(eye, Target, Vector3.UnitY));
-
-            if (!_gpu) HandleGrab(mvp); // GPU-path positions live in VRAM; grabbing is CPU-only
-
-            if (!_gpu)
-            {
-                for (int s = 0; s < SubSteps; s++) Step(t);
-                BuildClothMesh();
-                if (_topoDirty) { ReuploadClothIndices(clothVao); _topoDirty = false; }
-                UploadCloth(clothVbo);
-            }
-
-            GL.glViewport(0, 0, _w, _h);
-            GL.glClearColor(0f, 0f, 0f, 1f);
-            GL.glClear(GL.GL_COLOR_BUFFER_BIT | GL.GL_DEPTH_BUFFER_BIT);
-
-            GL.glDisable(GL.GL_DEPTH_TEST);
-            GL.glUseProgram(gradProg);
-            GL.glUniform2f(gScale, 1f, 1f);
-            GL.glBindVertexArray(quadVao);
-            GL.glDrawArrays(GL.GL_TRIANGLE_STRIP, 0, 4);
-
-            if (_gpu)
-            {
-                GpuCloth.Step(t, _windScale, _windOn ? 1 : 0, _aero ? 1 : 0,
-                              Mat.Struct, Mat.Shear, Mat.Bend);
-                GL.glEnable(GL.GL_DEPTH_TEST);
-                DrawFloor(mvp, eye);
-                GL.glUseProgram(litProg);
-                GL.glUniformMatrix4fv(uMVP, 1, 0, mvp);
-                GL.glUniform3f(uCam, eye.X, eye.Y, eye.Z);
-                GL.glUniform3f(uLight, 0.4f, 0.85f, 0.5f);
-                GL.glActiveTexture(GL.GL_TEXTURE0);
-                GL.glBindTexture(GL.GL_TEXTURE_2D, _fabricTex);
-                GL.glUniform1i(uTex, 0);
-                GL.glUniform3f(uFront, 0.85f, 0.12f, 0.22f);
-                GL.glUniform3f(uBack, 0.20f, 0.10f, 0.35f);
-                GpuCloth.Draw();
-                CaptureIfRequested();
-                Win.SwapBuffers(hdc);
-                continue;
-            }
-
-            GL.glEnable(GL.GL_DEPTH_TEST);
-            DrawFloor(mvp, eye);
-            DrawShadow(mvp);
-            GL.glUseProgram(litProg);
-            GL.glUniformMatrix4fv(uMVP, 1, 0, mvp);
-            GL.glUniform3f(uCam, eye.X, eye.Y, eye.Z);
-            GL.glUniform3f(uLight, 0.4f, 0.85f, 0.5f);
-            GL.glActiveTexture(GL.GL_TEXTURE0);
-            GL.glBindTexture(GL.GL_TEXTURE_2D, _fabricTex);
-            GL.glUniform1i(uTex, 0);
-
-            // cloth (two-sided)
-            GL.glUniform3f(uFront, 0.85f, 0.12f, 0.22f);
-            GL.glUniform3f(uBack, 0.20f, 0.10f, 0.35f);
-            GL.glBindVertexArray(clothVao);
-            GL.glDrawElements(GL.GL_TRIANGLES, MeshICount, GL.GL_UNSIGNED_INT, IntPtr.Zero);
-
-            // sphere (only when the cloth is draped over it)
-            if (_drape)
-            {
-                GL.glUseProgram(sphProg);
-                GL.glUniformMatrix4fv(sMVP, 1, 0, mvp);
-                GL.glUniform3f(sCam, eye.X, eye.Y, eye.Z);
-                GL.glUniform3f(sLight, 0.4f, 0.85f, 0.5f);
-                GL.glUniform3f(sColor, 0.16f, 0.17f, 0.20f);
-                GL.glBindVertexArray(sphVao);
-                GL.glDrawElements(GL.GL_TRIANGLES, SphICount, GL.GL_UNSIGNED_INT, IntPtr.Zero);
-            }
-
-            CaptureIfRequested();
-            Win.SwapBuffers(hdc);
-        }
-
-        Win.wglMakeCurrent(IntPtr.Zero, IntPtr.Zero);
-        Win.wglDeleteContext(ctx);
-        Win.ReleaseDC(hwnd, hdc);
-    }
-
-    static IntPtr WindowProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam)
-    {
-        switch (msg)
-        {
-            case Win.WM_SIZE:
-                int lp = (int)(long)lParam;
-                _w = Math.Max(1, lp & 0xFFFF);
-                _h = Math.Max(1, (lp >> 16) & 0xFFFF);
-                return IntPtr.Zero;
-
-            case Win.WM_LBUTTONDOWN:
-                _grab = true; _mx = Short(lParam, 0); _my = Short(lParam, 16);
-                return IntPtr.Zero;
-
-            case Win.WM_LBUTTONUP:
-                _grab = false;
-                return IntPtr.Zero;
-
-            case Win.WM_RBUTTONDOWN:
-                _orbit = true; _lastX = Short(lParam, 0); _lastY = Short(lParam, 16);
-                return IntPtr.Zero;
-
-            case Win.WM_RBUTTONUP:
-                _orbit = false;
-                return IntPtr.Zero;
-
-            case Win.WM_MOUSEMOVE:
-                {
-                    int x = Short(lParam, 0), y = Short(lParam, 16);
-                    _mx = x; _my = y;
-                    if (_orbit)
-                    {
-                        _yaw -= (x - _lastX) * 0.006f;
-                        _pitch += (y - _lastY) * 0.006f;
-                        float lim = 1.45f;
-                        if (_pitch > lim) _pitch = lim;
-                        if (_pitch < -lim) _pitch = -lim;
-                        _lastX = x; _lastY = y;
-                    }
-                }
-                return IntPtr.Zero;
-
-            case Win.WM_MOUSEWHEEL:
-                int delta = (short)((((long)wParam) >> 16) & 0xFFFF);
-                _dist *= 1f - delta / 1200f;
-                if (_dist < 1.5f) _dist = 1.5f;
-                if (_dist > 14f) _dist = 14f;
-                return IntPtr.Zero;
-
-            case Win.WM_KEYDOWN:
-                {
-                    int vk = (int)(long)wParam;
-                    if (vk == 0x20) DropOntoSphere();        // SPACE: drop sheet onto sphere
-                    else if (vk == 0x43) DropOntoFloor();      // C: drop flat sheet onto the floor
-                    else if (vk == 0x52) { InitCloth(); _drape = false; } // R: reset to curtain
-                    else if (vk == 0x54) _tearing = !_tearing; // T: toggle tearing
-                    else if (vk == 0x46) FlagMode();           // F: pin left edge (flag)
-                    else if (vk == 0x57) _windOn = !_windOn;   // W: toggle wind
-                    else if (vk == 0x47) _gpu = !_gpu;          // G: CPU <-> GPU path
-                    else if (vk == 0x4D) _matIdx = (_matIdx + 1) % Materials.Length; // M: cycle material
-                    else if (vk == 0x41) _aero = !_aero;        // A: aerodynamic wind coupling
-                    else if (vk == 0x50) _shot = true;          // P: save a PNG screenshot
-                    else if (vk == 0x56) _vsync = !_vsync;      // V: vsync on/off
-                    else if (vk == 0x31) ToggleCornerPin(0, 0);          // 1: top-left
-                    else if (vk == 0x32) ToggleCornerPin(N - 1, 0);      // 2: top-right
-                    else if (vk == 0x33) ToggleCornerPin(0, N - 1);      // 3: bottom-left
-                    else if (vk == 0x34) ToggleCornerPin(N - 1, N - 1);  // 4: bottom-right
-                    else if (vk == 0x26) _windScale = MathF.Min(_windScale * 1.25f, 20f); // Up: stronger
-                    else if (vk == 0x28) _windScale = MathF.Max(_windScale / 1.25f, 0f);  // Down: weaker
-                }
-                return IntPtr.Zero;
-
-            case Win.WM_DESTROY:
-                Win.PostQuitMessage(0);
-                return IntPtr.Zero;
-        }
-
-        return Win.DefWindowProcW(hWnd, msg, wParam, lParam);
     }
 
     private static int Short(IntPtr lParam, int shift) => (short)((((long)lParam) >> shift) & 0xFFFF);
@@ -587,7 +274,7 @@ internal static class Program
         //   dlambda = (-C - alphaTilde*lambda) / (w_a + w_b + alphaTilde)
         // with alphaTilde = compliance / dt^2. Compliance 0 collapses this to
         // ordinary (infinitely stiff) PBD; larger compliance yields a softer,
-        // iteration-count-independent material response.
+        // less iteration-sensitive material response.
         float dt2 = Dt * Dt;
         Array.Clear(Lambda, 0, Cons.Count);
         var mat = Mat; // constraint stiffness comes from the active material preset
@@ -619,12 +306,17 @@ internal static class Program
                 Pos[a] += wa * corr;
                 Pos[b] -= wb * corr;
             }
+            if (!_tearing) SolveTethers();
+            if (_drape) SphereCollide();
+            if (_scene == 3) BoxCollide();
+            FloorCollide();
         }
 
         TearPass();
 
-        SelfCollide();
+        if (_selfContact) SelfCollide();
         if (_drape) SphereCollide();
+        if (_scene == 3) BoxCollide();
         FloorCollide();
 
         // pin enforcement
@@ -749,7 +441,7 @@ internal static class Program
 
             Vector3 v = Pos[k] - Prev[k];          // implied velocity
             Vector3 vt = v - Vector3.Dot(v, n) * n; // tangential part
-            Prev[k] += vt * Friction;               // keep (1-Friction) of the slide
+            Prev[k] += vt * (1f - MathF.Pow(1f - Friction, 1f / (Iters + 1)));               // keep (1-Friction) of the slide
         }
     }
 
@@ -772,26 +464,36 @@ internal static class Program
 
             Vector3 v = Pos[k] - Prev[k];           // implied velocity
             Vector3 vt = new(v.X, 0f, v.Z);         // horizontal (tangential) part
-            Prev[k] += vt * FloorFriction;          // keep (1-FloorFriction) of the slide
+            Prev[k] += vt * (1f - MathF.Pow(1f - Friction, 1f / (Iters + 1)));
         }
     }
 
-    // Per-particle surface normals for the aerodynamic force, from central
-    // differences over grid neighbors — the same estimate the render mesh uses,
-    // but computed per substep so the force always sees the current shape.
+    // Area-weighted normals of surviving triangles; do not smooth across holes.
     private static void ComputeAeroNormals()
     {
-        for (int j = 0; j < N; j++)
-            for (int i = 0; i < N; i++)
-            {
-                int il = Math.Max(i - 1, 0), ir = Math.Min(i + 1, N - 1);
-                int jl = Math.Max(j - 1, 0), jr = Math.Min(j + 1, N - 1);
-                Vector3 dx = Pos[Idx(ir, j)] - Pos[Idx(il, j)];
-                Vector3 dy = Pos[Idx(i, jr)] - Pos[Idx(i, jl)];
-                Vector3 nrm = Vector3.Cross(dy, dx);
-                float l = nrm.Length();
-                AeroN[Idx(i, j)] = l > 1e-6f ? nrm / l : Vector3.UnitZ;
-            }
+        SurfaceNormals(AeroN);
+    }
+
+    static Vector3[] RenderNormals = new Vector3[N * N];
+    static void SurfaceNormals(Vector3[] normals)
+    {
+        Array.Clear(normals);
+        void Face(int a, int b, int c)
+        {
+            Vector3 n = Vector3.Cross(Pos[c] - Pos[a], Pos[b] - Pos[a]);
+            normals[a] += n; normals[b] += n; normals[c] += n;
+        }
+        for (int j = 0; j < N - 1; j++) for (int i = 0; i < N - 1; i++)
+        {
+            if (!QuadAlive(i, j)) continue;
+            int a = Idx(i, j), b = Idx(i + 1, j), c = Idx(i, j + 1), d = Idx(i + 1, j + 1);
+            Face(a, b, c); Face(b, d, c);
+        }
+        for (int k = 0; k < normals.Length; k++)
+        {
+            float length = normals[k].Length();
+            normals[k] = length > 1e-8f ? normals[k] / length : Vector3.UnitZ;
+        }
     }
 
     // P was pressed: read the back buffer (the frame just rendered, before the
@@ -812,9 +514,9 @@ internal static class Program
         try
         {
             Png.WriteRgbBottomUp(System.IO.Path.Combine(AppContext.BaseDirectory, name), px, _w, _h);
-            _shotName = name; // surfaced in the title-bar HUD
+            _notice = "Saved: " + name;
         }
-        catch (System.IO.IOException) { /* demo-grade: a failed save is not fatal */ }
+        catch (Exception error) when (error is System.IO.IOException or UnauthorizedAccessException) { _notice = "Screenshot failed: choose a writable application folder."; }
     }
 
     // ---- Curl-noise wind ---------------------------------------------------
@@ -859,9 +561,9 @@ internal static class Program
         float xf = p.X - xi, yf = p.Y - yi, zf = p.Z - zi;
         float u = Fade(xf), v = Fade(yf), w = Fade(zf);
 
-        float c000 = Hash3(xi, yi, zi),         c100 = Hash3(xi + 1, yi, zi);
-        float c010 = Hash3(xi, yi + 1, zi),     c110 = Hash3(xi + 1, yi + 1, zi);
-        float c001 = Hash3(xi, yi, zi + 1),     c101 = Hash3(xi + 1, yi, zi + 1);
+        float c000 = Hash3(xi, yi, zi), c100 = Hash3(xi + 1, yi, zi);
+        float c010 = Hash3(xi, yi + 1, zi), c110 = Hash3(xi + 1, yi + 1, zi);
+        float c001 = Hash3(xi, yi, zi + 1), c101 = Hash3(xi + 1, yi, zi + 1);
         float c011 = Hash3(xi, yi + 1, zi + 1), c111 = Hash3(xi + 1, yi + 1, zi + 1);
 
         float x00 = Lerp(c000, c100, u), x10 = Lerp(c010, c110, u);
@@ -928,7 +630,7 @@ internal static class Program
             {
                 Vector4 c = MulVec(mvp, Pos[k]);
                 if (c.W <= 0f) continue;
-                float px = (c.X / c.W * 0.5f + 0.5f) * _w;
+                float px = (c.X / c.W * 0.5f + 0.5f) * SceneWidth;
                 float py = (1f - (c.Y / c.W * 0.5f + 0.5f)) * _h;
                 float dx = px - _mx, dy = py - _my;
                 float d = dx * dx + dy * dy;
@@ -942,7 +644,7 @@ internal static class Program
         Vector4 clip = MulVec(mvp, Pos[_grabIndex]);
         if (clip.W <= 0f) return;
         float ndcZ = clip.Z / clip.W;
-        float mx = _mx / (float)_w * 2f - 1f;
+        float mx = _mx / (float)SceneWidth * 2f - 1f;
         float my = 1f - _my / (float)_h * 2f;
         float[] inv = Invert(mvp);
         Vector4 w = MulVec4(inv, mx, my, ndcZ, 1f);
@@ -991,18 +693,13 @@ internal static class Program
     {
         if (MeshV == null) MeshV = new float[N * N * 8];
         if (MeshI == null || _topoDirty) RebuildIndices();
+        SurfaceNormals(RenderNormals);
 
         for (int j = 0; j < N; j++)
         {
             for (int i = 0; i < N; i++)
             {
-                int il = Math.Max(i - 1, 0), ir = Math.Min(i + 1, N - 1);
-                int jl = Math.Max(j - 1, 0), jr = Math.Min(j + 1, N - 1);
-                Vector3 dx = Pos[Idx(ir, j)] - Pos[Idx(il, j)];
-                Vector3 dy = Pos[Idx(i, jr)] - Pos[Idx(i, jl)];
-                Vector3 nrm = Vector3.Cross(dy, dx);
-                float l = nrm.Length();
-                nrm = l > 1e-6f ? nrm / l : Vector3.UnitZ;
+                Vector3 nrm = RenderNormals[Idx(i, j)];
 
                 int o = Idx(i, j) * 8;
                 Vector3 p = Pos[Idx(i, j)];
@@ -1036,42 +733,6 @@ internal static class Program
         GL.glBindVertexArray(clothVao);
         GL.glBindBuffer(GL.GL_ELEMENT_ARRAY_BUFFER, _clothEbo);
         UploadU(GL.GL_ELEMENT_ARRAY_BUFFER, MeshI);
-    }
-
-    // UV sphere as position(3) + normal(3), matching SetPosNormalAttribs.
-    private static void BuildSphereMesh(int lat, int lon)
-    {
-        var v = new List<float>((lat + 1) * (lon + 1) * 6);
-        var idx = new List<uint>(lat * lon * 6);
-
-        for (int y = 0; y <= lat; y++)
-        {
-            float theta = y / (float)lat * MathF.PI;          // 0..pi
-            float st = MathF.Sin(theta), ct = MathF.Cos(theta);
-            for (int x = 0; x <= lon; x++)
-            {
-                float phi = x / (float)lon * 2f * MathF.PI;    // 0..2pi
-                float nx = st * MathF.Cos(phi);
-                float ny = ct;
-                float nz = st * MathF.Sin(phi);
-                v.Add(SphereC.X + SphereR * nx); v.Add(SphereC.Y + SphereR * ny); v.Add(SphereC.Z + SphereR * nz);
-                v.Add(nx); v.Add(ny); v.Add(nz);
-            }
-        }
-
-        int row = lon + 1;
-        for (int y = 0; y < lat; y++)
-            for (int x = 0; x < lon; x++)
-            {
-                uint a = (uint)(y * row + x), b = (uint)(y * row + x + 1);
-                uint c = (uint)((y + 1) * row + x), d = (uint)((y + 1) * row + x + 1);
-                idx.Add(a); idx.Add(c); idx.Add(b);
-                idx.Add(b); idx.Add(c); idx.Add(d);
-            }
-
-        SphV = v.ToArray();
-        SphI = idx.ToArray();
-        SphICount = SphI.Length;
     }
 
     // Reposition the sheet as a flat horizontal plane just above the sphere and
@@ -1115,20 +776,6 @@ internal static class Program
                 Pinned[k] = false;         // nothing pinned: the whole sheet falls
             }
         _drape = false;            // no sphere in this scene
-    }
-
-    // Planar projection matrix: flatten geometry onto the plane y = h along the
-    // light's travel direction l (so the shadow tracks the light). Built in the
-    // same column-major float[16] layout the rest of the math here uses.
-    private static float[] ShadowMatrix(float h, Vector3 l)
-    {
-        float a = 1f / l.Y;        // l.Y is negative (light points downward)
-        var m = new float[16];
-        m[0] = 1f;            m[4] = -l.X * a;    m[8]  = 0f; m[12] = l.X * a * h;
-        m[1] = 0f;            m[5] = 0f;          m[9]  = 0f; m[13] = h;
-        m[2] = 0f;            m[6] = -l.Z * a;    m[10] = 1f; m[14] = l.Z * a * h;
-        m[3] = 0f;            m[7] = 0f;          m[11] = 0f; m[15] = 1f;
-        return m;
     }
 
     private static float[] Perspective(float fovy, float aspect, float n, float f)
@@ -1201,29 +848,6 @@ internal static class Program
         GL.glEnableVertexAttribArray(2);
     }
 
-    private static void MakeStaticVao(float[] verts, uint[] indices, out uint vao)
-    {
-        vao = 0; uint vbo = 0, ebo = 0;
-        GL.glGenVertexArrays(1, ref vao);
-        GL.glBindVertexArray(vao);
-        GL.glGenBuffers(1, ref vbo);
-        GL.glBindBuffer(GL.GL_ARRAY_BUFFER, vbo);
-        UploadF(GL.GL_ARRAY_BUFFER, verts, GL.GL_STATIC_DRAW);
-        GL.glGenBuffers(1, ref ebo);
-        GL.glBindBuffer(GL.GL_ELEMENT_ARRAY_BUFFER, ebo);
-        UploadU(GL.GL_ELEMENT_ARRAY_BUFFER, indices);
-        SetPosNormalAttribs();
-    }
-
-    private static void SetPosNormalAttribs()
-    {
-        int stride = 6 * sizeof(float);
-        GL.glVertexAttribPointer(0, 3, GL.GL_FLOAT, 0, stride, 0);
-        GL.glEnableVertexAttribArray(0);
-        GL.glVertexAttribPointer(1, 3, GL.GL_FLOAT, 0, stride, 3 * sizeof(float));
-        GL.glEnableVertexAttribArray(1);
-    }
-
     private static void UploadCloth(uint vbo)
     {
         GL.glBindBuffer(GL.GL_ARRAY_BUFFER, vbo);
@@ -1239,7 +863,7 @@ internal static class Program
         }
     }
 
-    private static void UploadF(uint target, float[] data, uint usage)
+    internal static void UploadF(uint target, float[] data, uint usage)
     {
         GCHandle h = GCHandle.Alloc(data, GCHandleType.Pinned);
 
@@ -1284,129 +908,6 @@ internal static class Program
         return vao;
     }
 
-    // Procedural plain-weave fabric texture: alternating warp/weft threads, each
-    // raised thread caught by a soft highlight, with a little per-thread noise.
-    private static uint MakeFabricTexture(int s)
-    {
-        var px = new byte[s * s * 3];
-        const int threads = 8; // threads per tile
-
-        static float Hash(int x, int y)
-        {
-            int h = x * 374761393 + y * 668265263;
-            h = (h ^ (h >> 13)) * 1274126177;
-            return ((h ^ (h >> 16)) & 0xFFFF) / 65535f;
-        }
-        static byte B(float f) => (byte)Math.Clamp((int)(f * 255f), 0, 255);
-
-        for (int y = 0; y < s; y++)
-            for (int x = 0; x < s; x++)
-            {
-                float fx = x / (float)s * threads;
-                float fy = y / (float)s * threads;
-                int cx = (int)MathF.Floor(fx), cy = (int)MathF.Floor(fy);
-                float tx = fx - cx, ty = fy - cy;
-                bool over = ((cx + cy) & 1) == 0;                 // plain weave
-                float shade = over ? MathF.Sin(ty * MathF.PI) : MathF.Sin(tx * MathF.PI);
-                shade = 0.45f + 0.55f * shade;
-                float n = Hash(cx, cy) * 0.08f - 0.04f;           // thread-to-thread variation
-                int o = (y * s + x) * 3;
-                px[o]     = B(shade * 0.96f + n);
-                px[o + 1] = B(shade * 0.93f + n);
-                px[o + 2] = B(shade * 0.90f + n);
-            }
-
-        uint tex = 0;
-        GL.glGenTextures(1, ref tex);
-        GL.glActiveTexture(GL.GL_TEXTURE0);
-        GL.glBindTexture(GL.GL_TEXTURE_2D, tex);
-        GCHandle h = GCHandle.Alloc(px, GCHandleType.Pinned);
-        try
-        {
-            GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, (int)GL.GL_RGB8, s, s, 0,
-                            GL.GL_RGB, GL.GL_UNSIGNED_BYTE, h.AddrOfPinnedObject());
-        }
-        finally { h.Free(); }
-        GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_S, (int)GL.GL_REPEAT);
-        GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_T, (int)GL.GL_REPEAT);
-        GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, (int)GL.GL_LINEAR);
-        GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, (int)GL.GL_LINEAR_MIPMAP_LINEAR);
-        GL.glGenerateMipmap(GL.GL_TEXTURE_2D);
-        return tex;
-    }
-
-    private const string LitVS = @"#version 330 core
-layout(location=0) in vec3 aPos;
-layout(location=1) in vec3 aNormal;
-layout(location=2) in vec2 aUV;
-uniform mat4 uMVP;
-out vec3 vN;
-out vec3 vW;
-out vec2 vUV;
-void main(){
-    vW = aPos;
-    vN = aNormal;
-    vUV = aUV;
-    gl_Position = uMVP * vec4(aPos, 1.0);
-}";
-
-    private const string LitFS = @"#version 330 core
-in vec3 vN;
-in vec3 vW;
-in vec2 vUV;
-uniform vec3 uCam;
-uniform vec3 uLight;
-uniform vec3 uFront;
-uniform vec3 uBack;
-uniform sampler2D uTex;
-out vec4 FragColor;
-void main(){
-    vec3 N = normalize(vN);
-    vec3 V = normalize(uCam - vW);
-    bool front = dot(N, V) >= 0.0;     // which geometric side faces the camera
-    if (!front) N = -N;                // light the side we actually see
-    vec3 L = normalize(uLight);
-    float diff = max(dot(N, L), 0.0);
-    vec3 weave = texture(uTex, vUV * 6.0).rgb;
-    vec3 base = (front ? uFront : uBack) * weave * 1.25;
-    vec3 col = base * (0.25 + 0.75 * diff);
-    vec3 H = normalize(L + V);
-    col += vec3(1.0) * pow(max(dot(N, H), 0.0), 40.0) * 0.25;
-    col = col / (col + 0.85);
-    FragColor = vec4(pow(col, vec3(0.85)), 1.0);
-}";
-
-    private const string SphereVS = @"#version 330 core
-layout(location=0) in vec3 aPos;
-layout(location=1) in vec3 aNormal;
-uniform mat4 uMVP;
-out vec3 vN;
-out vec3 vW;
-void main(){
-    vW = aPos;
-    vN = aNormal;
-    gl_Position = uMVP * vec4(aPos, 1.0);
-}";
-
-    private const string SphereFS = @"#version 330 core
-in vec3 vN;
-in vec3 vW;
-uniform vec3 uCam;
-uniform vec3 uLight;
-uniform vec3 uColor;
-out vec4 FragColor;
-void main(){
-    vec3 N = normalize(vN);
-    vec3 V = normalize(uCam - vW);
-    vec3 L = normalize(uLight);
-    float diff = max(dot(N, L), 0.0);
-    vec3 col = uColor * (0.18 + 0.82 * diff);
-    vec3 H = normalize(L + V);
-    col += vec3(1.0) * pow(max(dot(N, H), 0.0), 24.0) * 0.18;
-    col = col / (col + 0.85);
-    FragColor = vec4(pow(col, vec3(0.85)), 1.0);
-}";
-
     private const string QuadVS = @"#version 330 core
 layout(location=0) in vec2 aPos;
 layout(location=1) in vec2 aUV;
@@ -1414,63 +915,12 @@ uniform vec2 uScale;
 out vec2 vUV;
 void main(){ vUV = aUV; gl_Position = vec4(aPos * uScale, 0.0, 1.0); }";
 
-    private const string GradFS = @"#version 330 core
-in vec2 vUV;
-out vec4 FragColor;
-void main(){
-    float d = length(vUV - vec2(0.5, 0.55));
-    vec3 c = mix(vec3(0.05, 0.055, 0.085), vec3(0.008, 0.008, 0.014), smoothstep(0.0, 0.85, d));
-    FragColor = vec4(c, 1.0);
-}";
-
-    // Ground plane: pos(3) + normal(3). A soft checkerboard from world XZ, fading
-    // out with distance so the plane reads as ground without looking like an
-    // infinite hard grid.
-    private const string FloorVS = @"#version 330 core
-layout(location=0) in vec3 aPos;
-layout(location=1) in vec3 aNormal;
-uniform mat4 uMVP;
-out vec3 vW;
-out vec3 vN;
-void main(){ vW = aPos; vN = aNormal; gl_Position = uMVP * vec4(aPos, 1.0); }";
-
-    private const string FloorFS = @"#version 330 core
-in vec3 vW;
-in vec3 vN;
-uniform vec3 uCam;
-uniform vec3 uLight;
-out vec4 FragColor;
-void main(){
-    vec2 g = vW.xz;
-    float checker = mod(floor(g.x) + floor(g.y), 2.0);   // 1m tiles
-    vec3 a = vec3(0.052, 0.055, 0.070);
-    vec3 b = vec3(0.034, 0.036, 0.048);
-    vec3 base = mix(a, b, checker);
-    // thin grid lines on top of the tiles
-    vec2 f = abs(fract(g) - 0.5);
-    float line = smoothstep(0.49, 0.5, max(f.x, f.y));
-    base = mix(base, vec3(0.09, 0.10, 0.13), line * 0.5);
-    float diff = max(dot(normalize(vN), normalize(uLight)), 0.0);
-    vec3 col = base * (0.55 + 0.45 * diff);
-    float fade = smoothstep(11.0, 3.0, length(uCam.xz - g)); // dim toward the horizon
-    col *= mix(0.25, 1.0, fade);
-    FragColor = vec4(col, 1.0);
-}";
-
-    // Cloth flattened onto the floor for a soft contact shadow. Reads position
-    // only; the projection is baked into uMVP on the CPU.
     private const string ShadowVS = @"#version 330 core
 layout(location=0) in vec3 aPos;
 uniform mat4 uMVP;
 void main(){ gl_Position = uMVP * vec4(aPos, 1.0); }";
 
-    private const string ShadowFS = @"#version 330 core
-uniform vec3 uColor;
-uniform float uAlpha;
-out vec4 FragColor;
-void main(){ FragColor = vec4(uColor, uAlpha); }";
-
-    private static uint BuildProgram(string vsSrc, string fsSrc)
+    internal static uint BuildProgram(string vsSrc, string fsSrc)
     {
         uint vs = Compile(GL.GL_VERTEX_SHADER, vsSrc);
         uint fs = Compile(GL.GL_FRAGMENT_SHADER, fsSrc);
@@ -1518,7 +968,7 @@ void main(){ FragColor = vec4(uColor, uAlpha); }";
         return sh;
     }
 
-    private static byte[] Ascii(string s)
+    internal static byte[] Ascii(string s)
     {
         var b = new byte[s.Length + 1];
         System.Text.Encoding.ASCII.GetBytes(s, 0, s.Length, b, 0);
@@ -1548,7 +998,7 @@ void main(){ FragColor = vec4(uColor, uAlpha); }";
         Win.wglMakeCurrent(hdc, tmp);
         IntPtr proc = Win.wglGetProcAddress("wglCreateContextAttribsARB");
 
-        if (proc != IntPtr.Zero)
+        if (proc != IntPtr.Zero && proc != (IntPtr)1 && proc != (IntPtr)2 && proc != (IntPtr)3 && proc != (IntPtr)(-1))
         {
             var create = Marshal.GetDelegateForFunctionPointer<GL.WglCreateContextAttribsARB>(proc);
             int[] attributes = [0x2091, 4, 0x2092, 3, 0x9126, 0x0001, 0]; // OpenGL 4.3 core (compute shaders)
@@ -1562,6 +1012,8 @@ void main(){ FragColor = vec4(uColor, uAlpha); }";
             }
         }
 
-        return tmp;
+        Win.wglMakeCurrent(IntPtr.Zero, IntPtr.Zero);
+        Win.wglDeleteContext(tmp);
+        throw new InvalidOperationException("OpenGL 4.3 is required. Update the graphics driver or select a supported GPU.");
     }
 }
