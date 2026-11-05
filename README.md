@@ -2,19 +2,19 @@
 
 A small, interactive cloth studio in C# and raw OpenGL. Pull a gingham sheet, fly a flag in turbulent wind, or drop blue satin over polished metal. Change the material while the simulation runs and watch the folds respond.
 
-**No engine, no NuGet packages, no downloaded textures.** Win32/WGL, OpenGL and the .NET base class library do the work. Fabric maps, wood, metal props, lighting and the interface are generated at runtime. The project remains standalone and MIT-licensed.
+**No engine, no NuGet packages, no downloaded textures.** Win32/WGL, OpenGL and the .NET base class library do the work. Fabric maps, wood, metal props, lighting and the interface are generated at runtime. The project is standalone and MIT-licensed.
 
 ![Gingham cotton in the cloth studio](screenshot1.jpg)
 
 ## Try it
 
-Requirements: **Windows 10/11**, a **.NET 10 SDK**, and a graphics driver supporting **OpenGL 4.3 core**. The included `global.json` selects a stable .NET 10 SDK. No preview SDK is required.
+Requirements: **Windows 10/11**, a **.NET 10 SDK**, and a graphics driver supporting **OpenGL 4.3 core**. The included `global.json` selects a stable .NET 10 SDK.
 
 ```powershell
 dotnet run --project Cloth.csproj -c Release
 ```
 
-The simulation starts immediately. Drag the fabric with the left mouse button; orbit with the right button and zoom with the wheel. All main settings are also available in the panel. Press `H` for a clean view and `P` to save a PNG beside the executable.
+The simulation starts immediately. Drag the fabric with the left mouse button; orbit with the right button and zoom with the wheel. All main settings are also available in the panel. Press `H` for a clean view and `P` to save a PNG beside the executable. If the application cannot start, the reason is shown in a message box and written to `cloth-error.log` beside the executable.
 
 ## Scenes and materials
 
@@ -36,7 +36,7 @@ The simulation starts immediately. Drag the fabric with the left mouse button; o
 
 ![Silk draped over a sphere](Docs/images/silk.jpg)
 
-Rendering uses two-sided fragment lighting, UV-anchored mipmapped fabric textures, weave bump mapping, an approximate satin sheen, tone mapping and exposure. A 2048-pixel depth shadow map with a 5×5 PCF filter replaces the old overlapping projected shadows. Metal supports, brass fittings and procedural wood give the cloth a setting and a sense of scale. These are lightweight raster effects, not path tracing or a measured textile BRDF.
+Rendering uses two-sided fragment lighting, UV-anchored mipmapped fabric textures, weave bump mapping, an approximate satin sheen, tone mapping and exposure. A 2048-pixel depth shadow map with a 5×5 PCF filter shadows the cloth and the props. Metal supports, brass fittings and procedural wood give the cloth a setting and a sense of scale. These are lightweight raster effects, not path tracing or a measured textile BRDF.
 
 ## CPU and GPU
 
@@ -87,52 +87,33 @@ Physics runs from a wall-clock accumulator: **120 CPU substeps or 240 GPU subste
 
 CPU materials use slack upper-distance constraints to permanent pins to reduce excessive extension near the attachments. These constraints allow folds; rubber has a larger elastic allowance. They are disabled while tearing is enabled and do not reconnect torn topology.
 
-Wind combines a steady breeze, gusts and a finite-difference curl of a noise potential. Aerodynamic mode applies a quadratic normal-pressure term from relative air velocity. CPU normals are area-weighted over surviving triangles so removed faces do not contribute after a tear. GPU aerodynamic normals come from the preceding completed mesh build.
+Wind combines a steady breeze, gusts and the curl of a value-noise vector potential, evaluated from the analytic noise gradient (24 lattice hashes per sample) so the flow is exactly divergence-free. Aerodynamic mode applies a quadratic normal-pressure term from relative air velocity. CPU normals are area-weighted over surviving triangles so removed faces do not contribute after a tear. GPU aerodynamic normals come from the preceding completed mesh build.
 
-Self-contact is particle-based, and obstacle contact projects nodes out of the surface. The crate includes a grid-sized contact skin to keep triangles from cutting through sharp edges. This is discrete collision handling: very forceful dragging can still produce intersections. Tearing removes overstretched constraints and their affected quads; it is a deliberately coarse fracture model.
+Self-contact is particle-based over an allocation-free uniform hash grid, and obstacle contact projects nodes out of the surface. The crate includes a grid-sized contact skin to keep triangles from cutting through sharp edges. This is discrete collision handling: very forceful dragging can still produce intersections. Tearing removes overstretched constraints and their affected quads; it is a deliberately coarse fracture model.
 
 The stretch heatmap estimates extension in the UV directions from the rendered surface. It is **not stress in physical units**. The CPU panel separately reports the maximum structural-edge extension relative to its rest length.
-
-## Verification and screenshots
-
-Run the dependency-free regression checks without opening a window:
-
-```powershell
-dotnet run -c Release -- --self-test
-```
-
-For console output from the built Windows application, invoke its DLL:
-
-```powershell
-dotnet bin/Release/net10.0/Cloth.dll --self-test
-```
-
-A deterministic capture mode renders through the real OpenGL pipeline into a hidden window. It requires a working Windows graphics session and GPU; it is not a software/headless renderer.
-
-```powershell
-dotnet bin/Release/net10.0/Cloth.dll --capture cotton.png --frames 180
-dotnet bin/Release/net10.0/Cloth.dll --capture silk.png --scene 2 --material 1 --frames 240
-dotnet bin/Release/net10.0/Cloth.dll --capture banner.png --gpu --frames 180
-```
-
-`--scene` is 0–5 in panel order; `--material` is 0–3 in table order. `--no-ui` hides the overlay. `--width` and `--height` specify the initial outer window dimensions, so the captured client area is slightly smaller. Each captured frame advances 1/60 simulated second. Capture-mode FPS is not a benchmark of interactive performance.
-
-The latest change and validation notes are in [Docs/CHANGES-2026-10-02.txt](Docs/CHANGES-2026-10-02.txt).
 
 ## Source map
 
 | File | Responsibility |
 | --- | --- |
-| `Program.cs` | CPU XPBD, wind, contact, topology, picking and GL setup helpers |
-| `ClothTethers.cs` | Unilateral pin-distance constraints |
-| `GpuCloth.cs` | Compute solver, GPU mesh, initialisation and reset |
-| `Studio.cs` | Scene setup, fixed clock, render passes, panel and input routing |
-| `StudioMaterials.cs` | Procedural fabric maps and lighting shaders |
-| `StudioMesh.cs` | Procedural supports and obstacle meshes |
-| `StudioUi.cs` | OpenGL overlay and a GDI atlas of the installed Segoe UI font |
-| `SelfTests.cs` | Dependency-free regression checks |
-| `GL.cs`, `Win.cs` | Native API bindings |
-| `Png.cs` | Dependency-free PNG encoder |
+| `Program.cs` | Entry point and error reporting |
+| `Native/Win32.cs` | Win32, GDI and WGL bindings |
+| `Native/Gl.cs` | OpenGL 4.3 entry points as unmanaged function pointers, context creation, shader and buffer helpers |
+| `Native/Png.cs` | Dependency-free PNG encoder |
+| `Simulation/ClothSim.cs` | CPU XPBD cloth: constraints, pin tethers, contacts, tearing, grabbing, render mesh |
+| `Simulation/SpatialHash.cs` | Uniform grid for self-contact |
+| `Simulation/Wind.cs` | Curl-noise wind field in C# and GLSL |
+| `Simulation/Material.cs` | Material presets and the shared simulation settings |
+| `Simulation/GpuCloth.cs` | Compute-shader banner: graph-coloured solver, GPU mesh, reset |
+| `Studio/Studio.cs` | Window, input, fixed clock, panel and the frame loop |
+| `Studio/Scene.cs` | Scene definitions: layout, pins, supports, wind and camera |
+| `Studio/Renderer.cs` | Shadow pass, props and the lit passes |
+| `Studio/Camera.cs` | Orbit camera, OpenGL projections, picking |
+| `Studio/StudioMaterials.cs` | Procedural fabric maps and lighting shaders |
+| `Studio/StudioMesh.cs` | Procedural supports and obstacle meshes |
+| `Studio/StudioUi.cs` | OpenGL overlay and a GDI atlas of the installed Segoe UI font |
+| `Studio/FrameClock.cs` | Wall-clock accumulator for fixed simulation ticks |
 
 ## License and support
 
