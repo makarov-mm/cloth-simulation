@@ -1,5 +1,16 @@
 # Cloth — material & motion
 
+[![license MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+![C#](https://img.shields.io/badge/C%23-239120)
+![.NET 10](https://img.shields.io/badge/.NET-10-512BD4?logo=dotnet&logoColor=white)
+![OpenGL](https://img.shields.io/badge/OpenGL-5586A4?logo=opengl&logoColor=white)
+![Windows](https://img.shields.io/badge/Windows-0078D6)
+
+[![GitHub Sponsors](https://img.shields.io/github/sponsors/makarov-mm?style=flat&logo=github)](https://github.com/sponsors/makarov-mm)
+[![LinkedIn](https://img.shields.io/badge/LinkedIn-0A66C2?logo=linkedin&logoColor=white)](https://www.linkedin.com/in/makarov-mm/)
+[![Threads](https://img.shields.io/badge/Threads-000000?logo=threads&logoColor=white)](https://www.threads.net/@m.m.makarov)
+[![Instagram](https://img.shields.io/badge/Instagram-E4405F?logo=instagram&logoColor=white)](https://www.instagram.com/m.m.makarov/)
+
 A small, interactive cloth studio in C# and raw OpenGL. Pull a gingham sheet, fly a flag in turbulent wind, or drop blue satin over polished metal. Change the material while the simulation runs and watch the folds respond.
 
 **No engine, no NuGet packages, no downloaded textures.** Win32/WGL, OpenGL and the .NET base class library do the work. Fabric maps, wood, metal props, lighting and the interface are generated at runtime. The project is standalone and MIT-licensed.
@@ -119,4 +130,4 @@ The stretch heatmap estimates extension in the UV directions from the rendered s
 
 MIT. Copyright Mykhailo Makarov; see [LICENSE](LICENSE).
 
-[![GitHub Sponsors](https://img.shields.io/github/sponsors/makarov-mm?style=flat&logo=github)](https://github.com/sponsors/makarov-mm)
+[Support my work on GitHub Sponsors](https://github.com/sponsors/makarov-mm).
